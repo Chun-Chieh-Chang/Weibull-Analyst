@@ -1,6 +1,28 @@
-﻿# Development Log — Weibull AI Analyst
+# Development Log — Weibull AI Analyst
 
 > **Systematic development history based on MECE principles**
+
+## 📅 2026-12-25 — Phase 18: Dynamic Live Model Enumeration for Google Gemini (AI Studio) & Agnes AI
+
+### Overview
+Replaced the hardcoded model pinning for both Google AI Studio (Gemini) and Agnes AI with live, API-backed model discovery so the AI Settings dropdown automatically stays in sync as providers release new models or retire older ones.
+
+### Changes
+- **Flexible model types (`src/types.ts`)**: Widened `GeminiModel` to `string`, added `AgnesModel = string` and `AIModelOption` (`{ id, label, description? }`), and removed the hardcoded `GeminiBackupModel` literal union.
+- **Live catalog discovery (`src/services/aiService.ts`)**:
+  - `fetchGeminiModels(apiKey, signal)`: Queries `@google/genai` `ai.models.list({ config: { pageSize: 100, queryBase: true, abortSignal } })`, requires `generateContent` support, filters out incompatible non-text/non-`systemInstruction` families (embedding, Imagen, Veo, Lyria, TTS, audio, image, live, robotics, Gemma, etc., with safe fallback if filtering empties the list), deduplicates, and sorts newest-first via `compareModelOptions`.
+  - `fetchAgnesModels(apiKey, signal)`: Queries `GET https://apihub.agnes-ai.com/v1/models` with `Authorization: Bearer <key>`, filters out non-chat modalities (image, video, audio, embedding, etc., respecting explicit modality metadata when present), deduplicates, and sorts newest-first.
+  - **Dynamic fallback & 404 catalog auto-recovery**: Replaced the hardcoded `GEMINI_BACKUP_MODELS` array with `buildFallbackChain(primary, liveOrCachedModels)` for both Gemini (up to 3 backups) and Agnes (up to 2 backups). If every candidate in the chain fails with `isModelUnavailable` (404 / 403), `analyzeWithAI` refreshes the provider's live catalog once and retries with the newest untried model.
+- **AI Settings UI (`src/components/ResultsPanel.tsx`)**:
+  - Added live-synced model dropdowns for both `GEMINI` and `AGNES`, with `localStorage` catalog caching (`gemini_models_cache` / `agnes_models_cache`), automatic background sync when opening Settings or entering/changing an API key (with `AbortController` cancellation and 600ms typing debounce), and a manual Sync/Refresh (`ArrowPathIcon`) button.
+  - Moved the API Key input above the Model selector so entering a key naturally populates the live model menu immediately below it; auto-selects the newest live model if a previously saved model was retired.
+  - Added a compact active provider/model bar on the AI Insights card and made the modal body vertically scrollable (`max-h-[90vh] overflow-y-auto`) for small mobile viewports.
+
+### Verification
+- `npx tsc --noEmit` → 0 errors; `npm run build` → exit 0 (PWA precache regenerated).
+- Unit test probe verified `compareModelOptions` ordering, `buildFallbackChain` deduplication/capping, `fetchGeminiModels` & `fetchAgnesModels` non-text filtering and sorting, and Agnes 404 retired-model live catalog auto-recovery.
+
+---
 
 ## 📅 2026-09-24 — Phase 17: Single-Language AI Output, Latest Built-in Models & Chrome-Free Chart Labels
 

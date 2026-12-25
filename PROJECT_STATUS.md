@@ -38,9 +38,9 @@
 ### 4. AI Providers
 | Provider | Status | Models |
 |----------|--------|--------|
-| Google Gemini | ✅ Done | gemini-3.8-flash (Default, pinned) + fallback chain gemini-3.7-flash / gemini-3.1-pro-preview / gemini-3.5-flash-lite |
+| Google Gemini | ✅ Done | Live dynamic catalog via `@google/genai` `models.list()` (newest-first, cached in localStorage, dynamic fallback chain) |
 | OpenAI | ✅ Done | gpt-4o-mini |
-| Agnes | ✅ Done | agnes-3.0-flash (reasoning model, 8192 tokens) |
+| Agnes | ✅ Done | Live dynamic catalog via `GET /v1/models` (text models filtered, newest-first, cached in localStorage, dynamic fallback chain, 8192 tokens) |
 | Anthropic Claude | ✅ Done | claude-sonnet-4-6, claude-haiku-4-5 |
 
 ### 5. CI/CD & Deployment

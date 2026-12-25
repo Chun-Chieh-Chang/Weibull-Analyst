@@ -1,6 +1,219 @@
 import { GoogleGenAI } from "@google/genai";
 import OpenAI from "openai";
-import { WeibullResult, Language, AIProvider, GeminiModel, GeminiBackupModel, OpenAIModel, ClaudeModel, GroupDataset } from "../types";
+import type { WeibullResult, Language, AIProvider, GeminiModel, AgnesModel, OpenAIModel, ClaudeModel, GroupDataset, AIModelOption } from "../types";
+
+export const AGNES_API_BASE = 'https://apihub.agnes-ai.com/v1';
+
+// Built-in fallback seeds used ONLY before the first live model sync succeeds
+// (e.g. when no API key is entered yet or offline on first launch). Once a live
+// list is fetched from the provider API, it completely supersedes these seeds.
+export const DEFAULT_GEMINI_MODELS: AIModelOption[] = [
+    { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash' },
+    { id: 'gemini-3.7-flash', label: 'gemini-3.7-flash' },
+    { id: 'gemini-3.1-pro-preview', label: 'gemini-3.1-pro-preview' },
+    { id: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite' },
+];
+
+export const DEFAULT_AGNES_MODELS: AIModelOption[] = [
+    { id: 'agnes-3.0-flash', label: 'agnes-3.0-flash' },
+];
+
+/* --- Live model discovery & ranking ----------------------------------------
+   Both Google AI Studio and Agnes AI roll out and retire models frequently.
+   We query each provider's live catalog endpoint, filter out non-text models
+   (image/video/audio/embedding/TTS/etc.) that cannot run Weibull text analysis,
+   and sort newest stable models first so the dropdown always reflects reality. */
+
+// Models incompatible with text-only generateContent + systemInstruction calls.
+const GEMINI_NON_TEXT_RE = /(?:^|[-_])(embed|embedding|imagen|veo|lyria|aqa|tts|live|image|img|audio|video|robotics|computer-use|deep-research|transcribe|whisper|music|speech|bison|gecko|gemma|learnlm|nano-banana)(?:$|[-_])/i;
+
+// Agnes exposes text, image, and video models on the same /v1/models endpoint;
+// filter out non-chat modalities so every dropdown entry works with /chat/completions.
+const AGNES_NON_TEXT_RE = /(?:^|[-_])(image|img|video|vid|audio|tts|stt|embed|embedding|whisper|music|speech|diffusion|flux|veo|sora|wan)(?:$|[-_])/i;
+
+const DATED_SNAPSHOT_RE = /(?:^|[-_])(00\d|\d{2}-\d{2}|\d{4}|\d{8})(?:$|[-_])/;
+const PREVIEW_TAG_RE = /(?:^|[-_])(preview|exp|experimental|beta|alpha)(?:$|[-_])/i;
+
+const extractModelVersion = (id: string): [number, number] => {
+    const match = id.match(/(?:^|[-_])(\d+)(?:\.(\d+))?(?:$|[-_])/);
+    if (!match) return [0, 0];
+    return [parseInt(match[1], 10), match[2] ? parseInt(match[2], 10) : 0];
+};
+
+const tierRank = (id: string): number => {
+    const lower = id.toLowerCase();
+    if (/(?:^|[-_])lite(?:$|[-_])/.test(lower)) return 2;
+    if (/(?:^|[-_])flash(?:$|[-_])/.test(lower)) return 0;
+    return 1;
+};
+
+export const compareModelOptions = (
+    a: AIModelOption & { created?: number },
+    b: AIModelOption & { created?: number },
+    preferredPrefix?: string
+): number => {
+    if (preferredPrefix) {
+        const aPref = a.id.toLowerCase().startsWith(preferredPrefix) ? 1 : 0;
+        const bPref = b.id.toLowerCase().startsWith(preferredPrefix) ? 1 : 0;
+        if (aPref !== bPref) return bPref - aPref;
+    }
+
+    const [aMaj, aMin] = extractModelVersion(a.id);
+    const [bMaj, bMin] = extractModelVersion(b.id);
+    if (aMaj !== bMaj) return bMaj - aMaj;
+    if (aMin !== bMin) return bMin - aMin;
+
+    // Prefer evergreen -latest aliases ahead of other unversioned IDs
+    const aLatest = /(?:^|[-_])latest$/i.test(a.id) ? 1 : 0;
+    const bLatest = /(?:^|[-_])latest$/i.test(b.id) ? 1 : 0;
+    if (aLatest !== bLatest) return bLatest - aLatest;
+
+    // Prefer rolling aliases over pinned date/revision snapshots
+    const aDated = DATED_SNAPSHOT_RE.test(a.id) ? 1 : 0;
+    const bDated = DATED_SNAPSHOT_RE.test(b.id) ? 1 : 0;
+    if (aDated !== bDated) return aDated - bDated;
+
+    // Prefer GA/stable over preview/experimental
+    const aPreview = PREVIEW_TAG_RE.test(a.id) ? 1 : 0;
+    const bPreview = PREVIEW_TAG_RE.test(b.id) ? 1 : 0;
+    if (aPreview !== bPreview) return aPreview - bPreview;
+
+    // Within same version & stability: flash → pro/standard → lite
+    const aTier = tierRank(a.id);
+    const bTier = tierRank(b.id);
+    if (aTier !== bTier) return aTier - bTier;
+
+    if (typeof a.created === 'number' && typeof b.created === 'number' && a.created !== b.created) {
+        return b.created - a.created;
+    }
+
+    return a.id.localeCompare(b.id);
+};
+
+const formatModelLabel = (id: string, displayName?: string): string => {
+    const cleanDisplay = displayName?.trim();
+    if (!cleanDisplay || cleanDisplay.toLowerCase() === id.toLowerCase()) {
+        return id;
+    }
+    return `${cleanDisplay} (${id})`;
+};
+
+export const fetchGeminiModels = async (apiKey: string, signal?: AbortSignal): Promise<AIModelOption[]> => {
+    const trimmedKey = apiKey.trim();
+    if (!trimmedKey) throw new Error("API Key is required.");
+
+    const ai = new GoogleGenAI({ apiKey: trimmedKey });
+    const pager = await ai.models.list({
+        config: {
+            pageSize: 100,
+            queryBase: true,
+            abortSignal: signal,
+        },
+    });
+
+    const generateCapable: AIModelOption[] = [];
+    const seen = new Set<string>();
+    const MAX_MODELS = 500;
+
+    for await (const model of pager) {
+        if (signal?.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+        }
+        const id = (model.name || '').replace(/^models\//, '').trim();
+        if (!id || seen.has(id)) continue;
+
+        const actions = model.supportedActions ?? [];
+        if (actions.length > 0 && !actions.includes('generateContent')) continue;
+
+        seen.add(id);
+        generateCapable.push({
+            id,
+            label: formatModelLabel(id, model.displayName),
+            description: model.description,
+        });
+
+        if (generateCapable.length >= MAX_MODELS) break;
+    }
+
+    const textModels = generateCapable.filter(m => !GEMINI_NON_TEXT_RE.test(m.id));
+    const finalList = textModels.length > 0 ? textModels : generateCapable;
+    finalList.sort((a, b) => compareModelOptions(a, b, 'gemini-'));
+    return finalList;
+};
+
+export const fetchAgnesModels = async (apiKey: string, signal?: AbortSignal): Promise<AIModelOption[]> => {
+    const trimmedKey = apiKey.trim();
+    if (!trimmedKey) throw new Error("API Key is required.");
+
+    const resp = await fetch(`${AGNES_API_BASE}/models`, {
+        method: 'GET',
+        headers: {
+            'Authorization': `Bearer ${trimmedKey}`,
+        },
+        signal,
+    });
+
+    if (!resp.ok) {
+        const errBody = await resp.text().catch(() => '');
+        throw httpError(resp.status, errBody);
+    }
+
+    const json = await resp.json();
+    const rawItems: any[] = Array.isArray(json)
+        ? json
+        : (Array.isArray(json?.data) ? json.data : (Array.isArray(json?.models) ? json.models : []));
+
+    type AgnesModelEntry = AIModelOption & { created?: number; isNonText: boolean };
+    const parsed: AgnesModelEntry[] = [];
+    const seen = new Set<string>();
+
+    for (const item of rawItems) {
+        const id = String(item?.id ?? item?.name ?? '').trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+
+        const displayName = typeof item?.display_name === 'string'
+            ? item.display_name
+            : (typeof item?.displayName === 'string' ? item.displayName : undefined);
+
+        const typeHint = [
+            item?.type,
+            item?.modality,
+            item?.category,
+            ...(Array.isArray(item?.modalities) ? item.modalities : []),
+            ...(Array.isArray(item?.output_modalities) ? item.output_modalities : []),
+        ].filter(Boolean).join(' ').toLowerCase();
+
+        // Explicit modality metadata beats regex; if output_modalities includes 'text' keep it.
+        const explicitlyTextOnlyOrChat = /\btext\b|\bchat\b|\bllm\b/.test(typeHint);
+        const explicitlyNonText = !explicitlyTextOnlyOrChat && /\b(image|video|audio|tts|stt|embedding|whisper|music)\b/.test(typeHint);
+        const isNonText = explicitlyNonText || AGNES_NON_TEXT_RE.test(id);
+
+        parsed.push({
+            id,
+            label: formatModelLabel(id, displayName),
+            description: typeof item?.description === 'string' ? item.description : undefined,
+            created: typeof item?.created === 'number' ? item.created : undefined,
+            isNonText,
+        });
+    }
+
+    const textModels = parsed.filter(m => !m.isNonText);
+    const finalEntries = textModels.length > 0 ? textModels : parsed;
+    finalEntries.sort((a, b) => compareModelOptions(a, b, 'agnes-'));
+
+    return finalEntries.map(({ id, label, description }) => ({ id, label, description }));
+};
+
+export const fetchProviderModels = async (
+    provider: 'GEMINI' | 'AGNES',
+    apiKey: string,
+    signal?: AbortSignal
+): Promise<AIModelOption[]> => {
+    return provider === 'GEMINI'
+        ? fetchGeminiModels(apiKey, signal)
+        : fetchAgnesModels(apiKey, signal);
+};
 
 /* --- Transient-failure retry ------------------------------------------------
    Provider APIs return capacity errors that clear on their own — the common one
@@ -36,29 +249,40 @@ const withRetry = async <T>(provider: AIProvider, run: () => Promise<T>, attempt
     }
 };
 
-/* --- Model fallback ---------------------------------------------------------
-   A single pinned model is a single point of failure: a 503 throttle outlives
-   any sane retry budget, and a retired or access-restricted model name fails
-   permanently (404 NOT_FOUND / 403 PERMISSION_DENIED). The backups below are
-   therefore tried in order once the primary has burned through its retries,
-   nearest same-family substitute first. */
-const GEMINI_BACKUP_MODELS: GeminiBackupModel[] = ['gemini-3.7-flash', 'gemini-3.1-pro-preview', 'gemini-3.5-flash-lite'];
+/* --- Dynamic model fallback -------------------------------------------------
+   A single model can be throttled (503) or retired (404 / 403). We build the
+   fallback chain dynamically from the user's selected model followed by up to
+   3 live/cached models from the same provider. If every candidate is unavailable
+   (e.g., stale cache after months away), we refresh the live catalog once and
+   retry with the newest untried model. */
 const BACKUP_MAX_ATTEMPTS = 2; // 1 initial call + 1 retry
 
-// Attempts per chain position: full budget for the primary, one retry for the
-// first substitute, a single attempt for anything deeper. Uniform budgets would
-// make a 4-model chain cost 20s+ of spinner time in a real outage, and a model
-// at position 3 is unlikely to succeed right after positions 1-2 failed. Worst
-// case waiting is therefore ~7s + 1s + 0 + 0 ≈ 8s, with every model tried.
 const attemptsForChainIndex = (index: number): number =>
     index === 0 ? MAX_ATTEMPTS : index === 1 ? BACKUP_MAX_ATTEMPTS : 1;
+
+export const buildFallbackChain = (primary: string, candidates: string[] = [], maxBackups: number = 3): string[] => {
+    const chain: string[] = [];
+    const seen = new Set<string>();
+    const add = (id: string) => {
+        const trimmed = id?.trim();
+        if (!trimmed || seen.has(trimmed)) return;
+        seen.add(trimmed);
+        chain.push(trimmed);
+    };
+    add(primary);
+    for (const candidate of candidates) {
+        if (chain.length >= 1 + maxBackups) break;
+        add(candidate);
+    }
+    return chain;
+};
 
 // "This model won't serve you right now, try another name" — distinct from a
 // malformed request, which must not cascade through every backup.
 const isModelUnavailable = (error: any): boolean => {
     const status = error?.status ?? error?.code ?? error?.response?.status;
     if (status === 404 || status === 403) return true;
-    return /(is not found|not supported|NOT_FOUND|PERMISSION_DENIED|does not have access)/i.test(String(error?.message ?? ''));
+    return /(is not found|not supported|NOT_FOUND|PERMISSION_DENIED|does not have access|model_not_found|does not exist)/i.test(String(error?.message ?? ''));
 };
 
 // Anything that justifies both retrying and, if that keeps failing, swapping the
@@ -68,10 +292,12 @@ const isFallbackWorthy = (error: any): boolean => isRetryable(error) || isModelU
 const withFallback = async <T>(
     provider: AIProvider,
     models: string[],
-    run: (model: string) => Promise<T>
+    run: (model: string) => Promise<T>,
+    onBackupAttempt?: () => void
 ): Promise<T> => {
     for (let i = 0; i < models.length; i++) {
         const model = models[i];
+        if (i > 0) onBackupAttempt?.();
         try {
             const value = await withRetry(provider, () => run(model), attemptsForChainIndex(i));
             if (i > 0) console.warn(`${provider}: served by fallback model ${model} (primary ${models[0]} unavailable)`);
@@ -99,11 +325,13 @@ export const analyzeWithAI = async (
     lang: Language,
     apiKey: string,
     provider: AIProvider = 'GEMINI',
-    geminiModel: GeminiModel = 'gemini-3.8-flash',
+    geminiModel: GeminiModel = DEFAULT_GEMINI_MODELS[0].id,
     openaiModel: OpenAIModel = 'gpt-4o-mini',
     claudeModel: ClaudeModel = 'claude-sonnet-4-6',
     label1: string = 'Group A',
-    label2: string = 'Group B'
+    label2: string = 'Group B',
+    agnesModel: AgnesModel = DEFAULT_AGNES_MODELS[0].id,
+    fallbackModels: string[] = []
 ) => {
     if (!apiKey) throw new Error("API Key is required.");
 
@@ -179,10 +407,12 @@ Important: Do NOT use LaTeX math symbols (e.g. $\\beta$). Use plain text (e.g. B
 ${languageRule}`;
     }
 
+    let attemptedBackups = 0;
+
     try {
         if (provider === 'GEMINI') {
             const ai = new GoogleGenAI({ apiKey });
-            return await withFallback(provider, [geminiModel, ...GEMINI_BACKUP_MODELS], async (model) => {
+            const runGemini = async (model: string) => {
                 const response = await ai.models.generateContent({
                     model,
                     contents: prompt,
@@ -191,14 +421,34 @@ ${languageRule}`;
                     }
                 });
                 return response.text;
-            });
+            };
+
+            const seedCandidates = fallbackModels.length > 0
+                ? fallbackModels
+                : DEFAULT_GEMINI_MODELS.map(m => m.id);
+            const chain = buildFallbackChain(geminiModel, seedCandidates, 3);
+
+            try {
+                return await withFallback(provider, chain, runGemini, () => { attemptedBackups++; });
+            } catch (error: any) {
+                if (isModelUnavailable(error)) {
+                    const liveModels = await fetchGeminiModels(apiKey).catch(() => [] as AIModelOption[]);
+                    const fresh = liveModels.find(m => !chain.includes(m.id));
+                    if (fresh) {
+                        attemptedBackups++;
+                        console.warn(`${provider}: refreshed live catalog and retrying with ${fresh.id}`);
+                        return await runGemini(fresh.id);
+                    }
+                }
+                throw error;
+            }
         } else if (provider === 'AGNES') {
-            return await withRetry(provider, async () => {
-                const resp = await fetch('https://apihub.agnes-ai.com/v1/chat/completions', {
+            const runAgnes = async (model: string) => {
+                const resp = await fetch(`${AGNES_API_BASE}/chat/completions`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
                     body: JSON.stringify({
-                        model: 'agnes-3.0-flash',
+                        model,
                         messages: [
                             {
                                 role: "system",
@@ -222,7 +472,24 @@ ${languageRule}`;
                 throw new Error(isZh
                     ? `API 回傳異常，前500字元: ${snippet}`
                     : `Unexpected API response (first 500 chars): ${snippet}`);
-            });
+            };
+
+            const chain = buildFallbackChain(agnesModel, fallbackModels, 2);
+
+            try {
+                return await withFallback(provider, chain, runAgnes, () => { attemptedBackups++; });
+            } catch (error: any) {
+                if (isModelUnavailable(error)) {
+                    const liveModels = await fetchAgnesModels(apiKey).catch(() => [] as AIModelOption[]);
+                    const fresh = liveModels.find(m => !chain.includes(m.id));
+                    if (fresh) {
+                        attemptedBackups++;
+                        console.warn(`${provider}: refreshed live catalog and retrying with ${fresh.id}`);
+                        return await runAgnes(fresh.id);
+                    }
+                }
+                throw error;
+            }
         } else if (provider === 'OPENAI') {
             return await withRetry(provider, async () => {
                 const openai = new OpenAI({ apiKey, dangerouslyAllowBrowser: true });
@@ -275,13 +542,13 @@ ${languageRule}`;
     } catch (error: any) {
         console.error(`${provider} API Error:`, error);
         const msg = error.message || "Unknown error";
-        // A capacity/availability error that survived the retries (and, for
-        // Gemini, the backup chain) deserves a plain-language note instead of
+        // A capacity/availability error that survived the retries (and any
+        // dynamic backup chain) deserves a plain-language note instead of
         // only the raw provider JSON envelope.
-        const fallbackNote = provider === 'GEMINI' && GEMINI_BACKUP_MODELS.length > 0
+        const fallbackNote = attemptedBackups > 0
             ? (isZh
-                ? `，並已嘗試 ${GEMINI_BACKUP_MODELS.length} 個備援模型`
-                : ` and tried ${GEMINI_BACKUP_MODELS.length} fallback model${GEMINI_BACKUP_MODELS.length > 1 ? 's' : ''}`)
+                ? `，並已嘗試 ${attemptedBackups} 個備援模型`
+                : ` and tried ${attemptedBackups} fallback model${attemptedBackups > 1 ? 's' : ''}`)
             : '';
         const hint = isFallbackWorthy(error)
             ? (isZh
